@@ -1,0 +1,139 @@
+parameters:
+  - name: environment
+    type: string
+  - name: workingDirectory
+    type: string
+  - name: agentPool
+    type: string
+  - name: azureServiceConnection
+    type: string
+  - name: toolsPath
+    type: string
+    default: 'C:\Tools'
+  - name: infracostCurrency
+    type: string
+    default: 'USD'
+  - name: softFailInfracost
+    type: boolean
+    default: true
+  - name: dependsOn
+    type: object
+    default: []
+  - name: condition
+    type: string
+    default: succeeded()
+
+stages:
+  - stage: Infracost
+    displayName: '3. Cost Estimation - Infracost (${{ parameters.environment }})'
+    dependsOn: ${{ parameters.dependsOn }}
+    condition: ${{ parameters.condition }}
+    jobs:
+      - job: EstimateCost
+        displayName: 'Run Infracost Scan on Terraform Plan JSON'
+        pool:
+          name: ${{ parameters.agentPool }}
+        steps:
+          - checkout: self
+            clean: true
+            displayName: 'Checkout Repository'
+
+          - task: AzureCLI@2
+            displayName: 'Generate Plan JSON & Run Infracost Scan'
+            continueOnError: ${{ parameters.softFailInfracost }}
+            inputs:
+              azureSubscription: '${{ parameters.azureServiceConnection }}'
+              scriptType: 'pscore'
+              scriptLocation: 'inlineScript'
+              addSpnToEnvironment: true
+              failOnStandardError: false
+              inlineScript: |
+                $ErrorActionPreference = 'Stop'
+                $env:PATH = "${{ parameters.toolsPath }};$env:PATH"
+
+                $infracostExe = Join-Path "${{ parameters.toolsPath }}" 'infracost.exe'
+                $workDir      = Join-Path "$(Build.SourcesDirectory)" "${{ parameters.workingDirectory }}"
+                $reportDir    = Join-Path "$(Build.ArtifactStagingDirectory)" 'infracost-reports'
+                $outJson      = Join-Path $reportDir "infracost-${{ parameters.environment }}.json"
+                $tempDir      = Join-Path "$(Agent.TempDirectory)" "infracost-${{ parameters.environment }}"
+                $planBin      = Join-Path $tempDir 'tfplan.binary'
+                $planJson     = Join-Path $tempDir 'tfplan.json'
+
+                if (-not (Test-Path $infracostExe)) { throw "infracost.exe not found at $infracostExe" }
+
+                New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
+                New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
+
+                # Resolve Infracost CLI token (supports both new and legacy variable names)
+                # Note: use StartsWith('$(') instead of literal macro names so ADO does not expand them inline.
+                $token = $env:INFRACOST_CLI_AUTHENTICATION_TOKEN
+                if ([string]::IsNullOrWhiteSpace($token) -or $token.StartsWith('$(')) {
+                  $token = $env:INFRACOST_API_KEY
+                }
+
+                if ([string]::IsNullOrWhiteSpace($token) -or $token.StartsWith('$(')) {
+                  $msg = 'Neither INFRACOST_CLI_AUTHENTICATION_TOKEN nor INFRACOST_API_KEY is set. Check Variable Group "terraform-secrets" and its pipeline permissions.'
+                  if ('${{ parameters.softFailInfracost }}' -eq 'True') {
+                    Write-Warning $msg
+                    Set-Content -Path (Join-Path $reportDir 'SKIPPED.txt') -Value $msg
+                    exit 0
+                  }
+                  throw $msg
+                }
+
+                $env:INFRACOST_CLI_AUTHENTICATION_TOKEN = $token
+
+                # Configure AzureRM provider auth (supports both Secret SPN and OIDC / WIF)
+                $env:ARM_CLIENT_ID       = $env:servicePrincipalId
+                $env:ARM_TENANT_ID       = $env:tenantId
+                $env:ARM_SUBSCRIPTION_ID = az account show --query id -o tsv
+                if (-not [string]::IsNullOrEmpty($env:servicePrincipalKey)) {
+                  $env:ARM_CLIENT_SECRET = $env:servicePrincipalKey
+                } elseif (-not [string]::IsNullOrEmpty($env:idToken)) {
+                  $env:ARM_USE_OIDC   = 'true'
+                  $env:ARM_OIDC_TOKEN = $env:idToken
+                } else {
+                  throw 'Neither servicePrincipalKey nor idToken was provided by AzureCLI@2.'
+                }
+
+                Push-Location $workDir
+                try {
+                  Write-Host '=== Terraform Init & Plan Binary ==='
+                  terraform.exe init -reconfigure -input=false
+                  if ($LASTEXITCODE -ne 0) { throw 'terraform init failed.' }
+
+                  terraform.exe plan -input=false -var-file="terraform.tfvars" -out="$planBin"
+                  if ($LASTEXITCODE -ne 0) { throw 'terraform plan failed.' }
+
+                  Write-Host '=== Convert Plan Binary to JSON ==='
+                  cmd.exe /c "terraform.exe show -json ""$planBin"" > ""$planJson"""
+                  if ($LASTEXITCODE -ne 0) { throw 'terraform show -json failed.' }
+
+                  Write-Host '=== Infracost Scan Summary ==='
+                  & $infracostExe scan "$planJson" --currency "${{ parameters.infracostCurrency }}" --no-color
+                  if ($LASTEXITCODE -ne 0) { throw 'infracost scan failed.' }
+
+                  Write-Host '=== Infracost Resource Breakdown ==='
+                  & $infracostExe inspect --group-by resource --no-color
+                  if ($LASTEXITCODE -ne 0) { throw 'infracost inspect failed.' }
+
+                  Write-Host '=== Infracost JSON Report ==='
+                  & $infracostExe scan "$planJson" --currency "${{ parameters.infracostCurrency }}" --json | Out-File -FilePath $outJson -Encoding utf8NoBOM
+                  if ($LASTEXITCODE -ne 0) { throw 'infracost JSON report generation failed.' }
+                } finally {
+                  Pop-Location
+                  if (Test-Path $tempDir) {
+                    Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+                  }
+                }
+            env:
+              INFRACOST_CLI_AUTHENTICATION_TOKEN: $(INFRACOST_CLI_AUTHENTICATION_TOKEN)
+              INFRACOST_API_KEY: $(INFRACOST_API_KEY)
+
+          - task: PublishPipelineArtifact@1
+            displayName: 'Publish Infracost Report'
+            condition: succeededOrFailed()
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)\infracost-reports'
+              artifact: 'infracost-report-${{ parameters.environment }}'
+              publishLocation: 'pipeline'

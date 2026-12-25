@@ -1,0 +1,39 @@
+parameters:
+  - name: environment
+    type: string
+  - name: approvers
+    type: string
+    default: ''
+  - name: timeoutInMinutes
+    type: number
+    default: 1440
+  - name: dependsOn
+    type: object
+    default: []
+  - name: condition
+    type: string
+    default: succeeded()
+
+stages:
+  - stage: ManualApproval
+    displayName: '5. Manual Approval (${{ parameters.environment }})'
+    dependsOn: ${{ parameters.dependsOn }}
+    condition: ${{ parameters.condition }}
+    jobs:
+      - job: WaitForApproval
+        displayName: 'Wait for Manual Approval'
+        pool: server
+        timeoutInMinutes: ${{ parameters.timeoutInMinutes }}
+        steps:
+          - task: ManualValidation@0
+            displayName: 'Approve Deployment to ${{ parameters.environment }}'
+            timeoutInMinutes: ${{ parameters.timeoutInMinutes }}
+            inputs:
+              notifyUsers: '${{ parameters.approvers }}'
+              instructions: |
+                Please review the following before approving deployment to "${{ parameters.environment }}":
+                  1. Terraform Plan artifact: tfplan-${{ parameters.environment }}
+                  2. Security Scan reports: security-reports-${{ parameters.environment }}
+                  3. Infracost report: infracost-report-${{ parameters.environment }}
+                Branch: $(Build.SourceBranch) | Build: $(Build.BuildNumber)
+              onTimeout: 'reject'

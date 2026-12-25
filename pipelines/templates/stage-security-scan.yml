@@ -1,0 +1,149 @@
+parameters:
+  - name: environment
+    type: string
+  - name: workingDirectory
+    type: string
+  - name: agentPool
+    type: string
+  - name: toolsPath
+    type: string
+    default: 'C:\Tools'
+  - name: scanTfsec
+    type: boolean
+    default: true
+  - name: scanTrivy
+    type: boolean
+    default: true
+  - name: scanCheckov
+    type: boolean
+    default: true
+  - name: scanGitleaks
+    type: boolean
+    default: true
+  - name: softFailSecurity
+    type: boolean
+    default: false
+  - name: dependsOn
+    type: object
+    default: []
+  - name: condition
+    type: string
+    default: succeeded()
+
+stages:
+  - stage: SecurityScan
+    displayName: '2. Security Scan (${{ parameters.environment }})'
+    dependsOn: ${{ parameters.dependsOn }}
+    condition: ${{ parameters.condition }}
+    jobs:
+      - job: RunSecurityScans
+        displayName: 'IaC & Secret Security Scans'
+        pool:
+          name: ${{ parameters.agentPool }}
+        steps:
+          - checkout: self
+            clean: true
+            fetchDepth: 0
+            displayName: 'Checkout Repository (Full History for Gitleaks)'
+
+          - pwsh: |
+              $ErrorActionPreference = 'Stop'
+              $reportDir = Join-Path "$(Build.ArtifactStagingDirectory)" 'security-reports'
+              New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
+              Write-Host "Security reports directory ready: $reportDir"
+            displayName: 'Prepare Security Reports Directory'
+
+          - ${{ if eq(parameters.scanTfsec, true) }}:
+            - pwsh: |
+                $ErrorActionPreference = 'Stop'
+                $tfsecExe  = Join-Path "${{ parameters.toolsPath }}" 'tfsec.exe'
+                $targetDir = Join-Path "$(Build.SourcesDirectory)" "${{ parameters.workingDirectory }}"
+                $reportDir = Join-Path "$(Build.ArtifactStagingDirectory)" 'security-reports'
+                $outFile   = Join-Path $reportDir 'tfsec-report.json'
+
+                if (-not (Test-Path $tfsecExe)) { throw "tfsec.exe not found at $tfsecExe" }
+
+                $argsList = @($targetDir, '--exclude-path', '.terraform', '--format', 'json', '--out', $outFile)
+                if ('${{ parameters.softFailSecurity }}' -eq 'True') {
+                  $argsList += '--soft-fail'
+                }
+
+                & $tfsecExe @argsList
+                $exitCode = $LASTEXITCODE
+                if (Test-Path $outFile) {
+                  Write-Host "tfsec report written to $outFile"
+                }
+                exit $exitCode
+              displayName: 'Scan with tfsec'
+              continueOnError: ${{ parameters.softFailSecurity }}
+
+          - ${{ if eq(parameters.scanTrivy, true) }}:
+            - pwsh: |
+                $ErrorActionPreference = 'Stop'
+                $trivyExe  = Join-Path "${{ parameters.toolsPath }}" 'trivy.exe'
+                $targetDir = Join-Path "$(Build.SourcesDirectory)" "${{ parameters.workingDirectory }}"
+                $reportDir = Join-Path "$(Build.ArtifactStagingDirectory)" 'security-reports'
+                $outFile   = Join-Path $reportDir 'trivy-report.json'
+
+                if (-not (Test-Path $trivyExe)) { throw "trivy.exe not found at $trivyExe" }
+
+                $failCode = if ('${{ parameters.softFailSecurity }}' -eq 'True') { '0' } else { '1' }
+
+                & $trivyExe config $targetDir --skip-dirs .terraform --severity HIGH,CRITICAL --format json --output $outFile --exit-code 0
+                & $trivyExe config $targetDir --skip-dirs .terraform --severity HIGH,CRITICAL --format table --exit-code $failCode
+                exit $LASTEXITCODE
+              displayName: 'Scan with Trivy (Config)'
+              continueOnError: ${{ parameters.softFailSecurity }}
+
+          - ${{ if eq(parameters.scanCheckov, true) }}:
+            - pwsh: |
+                $ErrorActionPreference = 'Stop'
+                $checkovExe = Join-Path "${{ parameters.toolsPath }}" 'checkov.exe'
+                $targetDir  = Join-Path "$(Build.SourcesDirectory)" "${{ parameters.workingDirectory }}"
+                $reportDir  = Join-Path "$(Build.ArtifactStagingDirectory)" 'security-reports'
+                $outFile    = Join-Path $reportDir 'checkov-report.json'
+
+                if (-not (Test-Path $checkovExe)) { throw "checkov.exe not found at $checkovExe" }
+
+                $argsList = @(
+                  '-d', $targetDir,
+                  '--framework', 'terraform',
+                  '--skip-path', '.terraform',
+                  '--output', 'cli',
+                  '--output', 'json',
+                  '--output-file-path', "console,$outFile",
+                  '--soft-fail'
+                )
+
+                & $checkovExe @argsList
+                if (Test-Path $outFile) {
+                  Write-Host "Checkov report written to $outFile"
+                }
+                exit 0
+              displayName: 'Scan with Checkov'
+              continueOnError: true
+          
+
+          - ${{ if eq(parameters.scanGitleaks, true) }}:
+            - pwsh: |
+                $ErrorActionPreference = 'Stop'
+                $gitleaksExe = Join-Path "${{ parameters.toolsPath }}" 'gitleaks.exe'
+                $reportDir   = Join-Path "$(Build.ArtifactStagingDirectory)" 'security-reports'
+                $outFile     = Join-Path $reportDir 'gitleaks-report.json'
+
+                if (-not (Test-Path $gitleaksExe)) { throw "gitleaks.exe not found at $gitleaksExe" }
+
+                $failCode = if ('${{ parameters.softFailSecurity }}' -eq 'True') { '0' } else { '1' }
+
+                & $gitleaksExe detect --source "$(Build.SourcesDirectory)" --report-format json --report-path $outFile --exit-code $failCode --no-banner
+                exit $LASTEXITCODE
+              displayName: 'Scan Secrets with Gitleaks'
+              continueOnError: ${{ parameters.softFailSecurity }}
+
+          - task: PublishPipelineArtifact@1
+            displayName: 'Publish Security Scan Reports'
+            condition: succeededOrFailed()
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)\security-reports'
+              artifact: 'security-reports-${{ parameters.environment }}'
+              publishLocation: 'pipeline'

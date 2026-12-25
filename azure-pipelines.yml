@@ -1,0 +1,251 @@
+name: $(Date:yyyyMMdd)$(Rev:.r)-${{ parameters.environment }}-$(Build.SourceBranchName)
+
+trigger:
+  branches:
+    include:
+      - main
+      - feature/*
+  paths:
+    include:
+      - azure-pipelines.yml
+      - pipelines/**
+      - modules/**
+      - environments/**
+
+pr:
+  branches:
+    include:
+      - main
+
+parameters:
+  # Target Environment Selection
+  - name: environment
+    displayName: 'Target Environment'
+    type: string
+    default: prod
+    values:
+      - dev
+      - qa
+      - prod
+
+  # Agent & Azure Auth Settings  ###
+  - name: agentPool
+    displayName: 'Self-Hosted Windows Agent Pool'
+    type: string
+    default: 'Next-Door-Pool'
+
+  - name: azureServiceConnection
+    displayName: 'Azure Service Connection Name'
+    type: string
+    default: 'Next-Door-Svc'
+
+  - name: toolsPath
+    displayName: 'Tools Folder Path on Agent'
+    type: string
+    default: 'C:\Tools'
+
+  - name: approvers
+    displayName: 'Manual Approval Notify Users (comma-separated emails)'
+    type: string
+    default: 'akmalh4921@gmail.com'
+
+  - name: approvalTimeoutMinutes
+    displayName: 'Manual Approval Timeout (minutes)'
+    type: number
+    default: 1440
+
+  # Stage Execution Controls
+  - name: runInitFmtValidate
+    displayName: 'Stage 1: Run Init, Fmt & Validate'
+    type: boolean
+    default: true
+
+  - name: runSecurityScan
+    displayName: 'Stage 2: Run Security Scan'
+    type: boolean
+    default: true
+
+  - name: runInfracost
+    displayName: 'Stage 3: Run Infracost Cost Estimation'
+    type: boolean
+    default: true
+
+  - name: runPlan
+    displayName: 'Stage 4: Run Terraform Plan'
+    type: boolean
+    default: true
+
+  - name: runManualApproval
+    displayName: 'Stage 5: Run Manual Approval (main only)'
+    type: boolean
+    default: true
+
+  - name: runApply
+    displayName: 'Stage 6: Run Terraform Apply (main only)'
+    type: boolean
+    default: true
+
+  # Individual Security Scanner Controls
+  - name: scanTfsec
+    displayName: 'Security Tool: tfsec'
+    type: boolean
+    default: true
+
+  - name: scanTrivy
+    displayName: 'Security Tool: Trivy'
+    type: boolean
+    default: true
+
+  - name: scanCheckov
+    displayName: 'Security Tool: Checkov'
+    type: boolean
+    default: true
+
+  - name: scanGitleaks
+    displayName: 'Security Tool: Gitleaks'
+    type: boolean
+    default: true
+
+  - name: softFailSecurity
+    displayName: 'Security Scan: Soft-Fail (warn instead of block)'
+    type: boolean
+    default: true
+
+  # Infracost Settings
+  - name: infracostCurrency
+    displayName: 'Infracost Currency'
+    type: string
+    default: 'USD'
+
+  - name: softFailInfracost
+    displayName: 'Infracost: Soft-Fail (warn if API key missing or error)'
+    type: boolean
+    default: false
+
+variables:
+  - name: TF_IN_AUTOMATION
+    value: 'true'
+  - group: terraform-secrets
+
+stages:
+  # Stage 1: Init, Fmt & Validate
+  - template: pipelines/templates/stage-init-fmt-validate.yml
+    parameters:
+      environment: '${{ parameters.environment }}'
+      workingDirectory: 'environments/${{ parameters.environment }}'
+      agentPool: '${{ parameters.agentPool }}'
+      azureServiceConnection: '${{ parameters.azureServiceConnection }}'
+      toolsPath: '${{ parameters.toolsPath }}'
+      dependsOn: []
+      condition: >-
+        and(
+          not(canceled()),
+          ${{ eq(parameters.runInitFmtValidate, true) }},
+          ne(variables['Build.SourceBranch'], 'refs/heads/main')
+        )
+
+  # Stage 2: Security Scan (tfsec, trivy, checkov, gitleaks)
+  - template: pipelines/templates/stage-security-scan.yml
+    parameters:
+      environment: '${{ parameters.environment }}'
+      workingDirectory: 'environments/${{ parameters.environment }}'
+      agentPool: '${{ parameters.agentPool }}'
+      toolsPath: '${{ parameters.toolsPath }}'
+      scanTfsec: ${{ parameters.scanTfsec }}
+      scanTrivy: ${{ parameters.scanTrivy }}
+      scanCheckov: ${{ parameters.scanCheckov }}
+      scanGitleaks: ${{ parameters.scanGitleaks }}
+      softFailSecurity: ${{ parameters.softFailSecurity }}
+      dependsOn:
+        - InitFmtValidate
+      condition: >-
+        and(
+          not(canceled()),
+          ${{ eq(parameters.runSecurityScan, true) }},
+          ne(variables['Build.SourceBranch'], 'refs/heads/main'),
+          in(dependencies.InitFmtValidate.result, 'Succeeded', 'SucceededWithIssues', 'Skipped')
+        )
+
+  # Stage 3: Infracost Cost Estimation
+  - template: pipelines/templates/stage-infracost.yml
+    parameters:
+      environment: '${{ parameters.environment }}'
+      workingDirectory: 'environments/${{ parameters.environment }}'
+      agentPool: '${{ parameters.agentPool }}'
+      azureServiceConnection: '${{ parameters.azureServiceConnection }}'
+      toolsPath: '${{ parameters.toolsPath }}'
+      infracostCurrency: '${{ parameters.infracostCurrency }}'
+      softFailInfracost: ${{ parameters.softFailInfracost }}
+      dependsOn:
+        - InitFmtValidate
+        - SecurityScan
+      condition: >-
+        and(
+          not(canceled()),
+          ${{ eq(parameters.runInfracost, true) }},
+          ne(variables['Build.SourceBranch'], 'refs/heads/main'),
+          in(dependencies.InitFmtValidate.result, 'Succeeded', 'SucceededWithIssues', 'Skipped'),
+          in(dependencies.SecurityScan.result, 'Succeeded', 'SucceededWithIssues', 'Skipped')
+        )
+
+  # Stage 4: Terraform Plan (runs on both feature/* and main)
+  - template: pipelines/templates/stage-plan.yml
+    parameters:
+      environment: '${{ parameters.environment }}'
+      workingDirectory: 'environments/${{ parameters.environment }}'
+      agentPool: '${{ parameters.agentPool }}'
+      azureServiceConnection: '${{ parameters.azureServiceConnection }}'
+      toolsPath: '${{ parameters.toolsPath }}'
+      dependsOn:
+        - InitFmtValidate
+        - SecurityScan
+        - Infracost
+      condition: >-
+        and(
+          ${{ eq(parameters.runPlan, true) }},
+          in(dependencies.InitFmtValidate.result, 'Succeeded', 'SucceededWithIssues', 'Skipped'),
+          in(dependencies.SecurityScan.result, 'Succeeded', 'SucceededWithIssues', 'Skipped'),
+          in(dependencies.Infracost.result, 'Succeeded', 'SucceededWithIssues', 'Skipped')
+        )
+
+  # Stage 5: Manual Approval (main branch only)
+  - template: pipelines/templates/stage-manual-approval.yml
+    parameters:
+      environment: '${{ parameters.environment }}'
+      approvers: '${{ parameters.approvers }}'
+      timeoutInMinutes: ${{ parameters.approvalTimeoutMinutes }}
+      dependsOn:
+        - Plan
+      condition: >-
+        and(
+          ${{ eq(parameters.runManualApproval, true) }},
+          eq(variables['Build.SourceBranch'], 'refs/heads/main'),
+          in(dependencies.Plan.result, 'Succeeded', 'SucceededWithIssues')
+        )
+
+  # Stage 6: Terraform Apply (main branch only, depends on Plan & ManualApproval)
+  - template: pipelines/templates/stage-apply.yml
+    parameters:
+      environment: '${{ parameters.environment }}'
+      workingDirectory: 'environments/${{ parameters.environment }}'
+      agentPool: '${{ parameters.agentPool }}'
+      azureServiceConnection: '${{ parameters.azureServiceConnection }}'
+      toolsPath: '${{ parameters.toolsPath }}'
+      adoEnvironmentName: '${{ parameters.environment }}'
+      dependsOn:
+        - Plan
+        - ManualApproval
+      condition: >-
+        and(
+          not(canceled()),
+          ${{ eq(parameters.runApply, true) }},
+          eq(variables['Build.SourceBranch'], 'refs/heads/main'),
+          in(dependencies.Plan.result, 'Succeeded', 'SucceededWithIssues'),
+          or(
+            eq(dependencies.ManualApproval.result, 'Succeeded'),
+            and(
+              ${{ eq(parameters.runManualApproval, false) }},
+              eq(dependencies.ManualApproval.result, 'Skipped')
+            )
+          )
+        )
