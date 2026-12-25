@@ -22,7 +22,7 @@ parameters:
   - name: environment
     displayName: 'Target Environment'
     type: string
-    default: prod
+    default: prod     ###### revert testing to prod
     values:
       - dev
       - qa
